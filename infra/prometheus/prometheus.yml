@@ -1,0 +1,41 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - "alert_rules.yaml"
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: []
+
+scrape_configs:
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: "tool-registry"
+    static_configs:
+      - targets: ["tool-registry:8000"]
+    metrics_path: /metrics
+
+  - job_name: "agent-search"
+    static_configs:
+      - targets: ["agent-search:8001"]
+    metrics_path: /metrics
+
+  - job_name: "agent-summarize"
+    static_configs:
+      - targets: ["agent-summarize:8002"]
+    metrics_path: /metrics
+
+  - job_name: "agent-code"
+    static_configs:
+      - targets: ["agent-code:8003"]
+    metrics_path: /metrics
+
+  - job_name: "orchestrator"
+    static_configs:
+      - targets: ["orchestrator:9000"]
+    metrics_path: /metrics

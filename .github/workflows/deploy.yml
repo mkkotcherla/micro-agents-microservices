@@ -1,0 +1,163 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+env:
+  REGISTRY: ghcr.io
+  ORG: your-org
+
+jobs:
+  build-and-push:
+    name: Build & push (${{ matrix.service.name }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        service:
+          - name: tool-registry
+            context: tool-registry
+            image: tool-registry
+          - name: tool-web-search
+            context: tools/tool-web-search
+            image: tool-web-search
+          - name: tool-code-exec
+            context: tools/tool-code-exec
+            image: tool-code-exec
+          - name: agent-search
+            context: agents/agent-search
+            image: agent-search
+          - name: agent-summarize
+            context: agents/agent-summarize
+            image: agent-summarize
+          - name: agent-code
+            context: agents/agent-code
+            image: agent-code
+          - name: orchestrator
+            context: orchestrator
+            image: orchestrator
+
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU (multi-arch)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.ORG }}/${{ matrix.service.image }}
+          tags: |
+            type=sha,prefix=sha-
+            type=ref,event=branch
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ${{ matrix.service.context }}/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-staging:
+    name: Deploy to staging
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v3
+
+      - name: Configure kubeconfig
+        run: |
+          echo "${{ secrets.KUBE_CONFIG_STAGING }}" | base64 -d > /tmp/kubeconfig
+          export KUBECONFIG=/tmp/kubeconfig
+
+      - name: Deploy to staging
+        env:
+          KUBECONFIG: /tmp/kubeconfig
+          IMAGE_TAG: sha-${{ github.sha }}
+        run: |
+          for svc in tool-registry agent-search agent-summarize agent-code orchestrator; do
+            kubectl set image deployment/$svc \
+              $svc=${{ env.REGISTRY }}/${{ env.ORG }}/$svc:$IMAGE_TAG \
+              -n agents-staging
+          done
+          kubectl rollout status deployment/orchestrator -n agents-staging --timeout=120s
+
+      - name: Smoke test staging
+        run: |
+          sleep 10
+          STAGING_URL="${{ secrets.STAGING_URL }}"
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$STAGING_URL/health")
+          if [ "$STATUS" != "200" ]; then
+            echo "Smoke test failed: /health returned $STATUS"
+            exit 1
+          fi
+          echo "Smoke test passed"
+
+  deploy-production:
+    name: Deploy to production
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v3
+
+      - name: Configure kubeconfig
+        run: |
+          echo "${{ secrets.KUBE_CONFIG_PRODUCTION }}" | base64 -d > /tmp/kubeconfig
+
+      - name: Deploy to production
+        id: deploy
+        env:
+          KUBECONFIG: /tmp/kubeconfig
+          IMAGE_TAG: sha-${{ github.sha }}
+        run: |
+          for svc in tool-registry agent-search agent-summarize agent-code orchestrator; do
+            kubectl set image deployment/$svc \
+              $svc=${{ env.REGISTRY }}/${{ env.ORG }}/$svc:$IMAGE_TAG \
+              -n agents
+          done
+          kubectl rollout status deployment/orchestrator -n agents --timeout=300s
+          echo "deploy_succeeded=true" >> $GITHUB_OUTPUT
+
+      - name: Rollback on failure
+        if: failure() && steps.deploy.outcome == 'failure'
+        env:
+          KUBECONFIG: /tmp/kubeconfig
+        run: |
+          echo "Deployment failed — initiating rollback"
+          for svc in tool-registry agent-search agent-summarize agent-code orchestrator; do
+            kubectl rollout undo deployment/$svc -n agents
+          done
+          kubectl rollout status deployment/orchestrator -n agents --timeout=120s
+          echo "Rollback complete"

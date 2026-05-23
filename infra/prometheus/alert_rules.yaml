@@ -1,0 +1,65 @@
+groups:
+  - name: agent_alerts
+    rules:
+      - alert: AgentHighErrorRate
+        expr: |
+          sum(rate(agent_tasks_total{status="failed"}[2m])) by (agent_id)
+          /
+          sum(rate(agent_tasks_total[2m])) by (agent_id)
+          > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent {{ $labels.agent_id }} error rate > 5%"
+          description: "{{ $labels.agent_id }} has a failure rate of {{ $value | humanizePercentage }} over the last 2 minutes."
+
+      - alert: AgentRunawayTask
+        expr: |
+          histogram_quantile(0.99, sum(rate(agent_steps_per_task_bucket[5m])) by (le, agent_id)) > 15
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent {{ $labels.agent_id }} p99 step count > 15"
+          description: "{{ $labels.agent_id }} tasks are using too many steps — possible infinite loop."
+
+      - alert: LLMTokenCostSpike
+        expr: |
+          sum(rate(agent_llm_tokens_total[10m])) > 50000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM token rate spike detected"
+          description: "Token consumption rate is {{ $value | humanize }} tokens/s — possible cost runaway."
+
+      - alert: AgentLatencyHigh
+        expr: |
+          histogram_quantile(0.99, sum(rate(agent_task_duration_seconds_bucket[5m])) by (le, agent_id)) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent {{ $labels.agent_id }} p99 latency > 10s"
+          description: "{{ $labels.agent_id }} task p99 duration is {{ $value }}s."
+
+      - alert: ToolRegistryDown
+        expr: |
+          up{job="tool-registry"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Tool Registry is unreachable"
+          description: "No healthy tool-registry pod has been detected for more than 1 minute."
+
+      - alert: DLQDepthHigh
+        expr: |
+          kafka_consumer_group_lag{topic="agent.tasks.dlq", group="dlq-handler"} > 100
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DLQ consumer lag > 100"
+          description: "{{ $value }} unprocessed messages in the dead letter queue."

@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-code
+  namespace: agents
+spec:
+  selector:
+    app: agent-code
+  ports:
+    - name: http
+      port: 8003
+      targetPort: 8003
+  type: ClusterIP

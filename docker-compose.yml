@@ -1,0 +1,226 @@
+version: "3.9"
+
+networks:
+  agents-net:
+    driver: bridge
+
+services:
+  # ── Infrastructure ──────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    networks: [agents-net]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    networks: [agents-net]
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+  kafka:
+    image: bitnami/kafka:3.6
+    ports:
+      - "9092:9092"
+    networks: [agents-net]
+    environment:
+      KAFKA_CFG_NODE_ID: "1"
+      KAFKA_CFG_PROCESS_ROLES: "broker,controller"
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_CFG_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_CFG_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT"
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_CFG_NUM_PARTITIONS: "3"
+      KAFKA_CFG_DEFAULT_REPLICATION_FACTOR: "1"
+      ALLOW_PLAINTEXT_LISTENER: "yes"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    volumes:
+      - ./infra/otel/otel-collector-config.yaml:/etc/otel-collector-config.yaml:ro
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    networks: [agents-net]
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/prometheus/alert_rules.yaml:/etc/prometheus/alert_rules.yaml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.console.libraries=/usr/share/prometheus/console_libraries"
+      - "--web.console.templates=/usr/share/prometheus/consoles"
+    networks: [agents-net]
+
+  # ── Tool Registry ───────────────────────────────────────────────────────────
+  tool-registry:
+    build:
+      context: .
+      dockerfile: tool-registry/Dockerfile
+    ports:
+      - "8000:8000"
+    networks: [agents-net]
+    environment:
+      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/tool_registry
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ── Tool Services ───────────────────────────────────────────────────────────
+  tool-web-search:
+    build:
+      context: .
+      dockerfile: tools/tool-web-search/Dockerfile
+    ports:
+      - "8100:8100"
+    networks: [agents-net]
+    environment:
+      TOOL_REGISTRY_URL: http://tool-registry:8000
+      SELF_URL: http://tool-web-search:8100
+    depends_on:
+      tool-registry:
+        condition: service_healthy
+
+  tool-code-exec:
+    build:
+      context: .
+      dockerfile: tools/tool-code-exec/Dockerfile
+    ports:
+      - "8101:8101"
+    networks: [agents-net]
+    environment:
+      TOOL_REGISTRY_URL: http://tool-registry:8000
+      SELF_URL: http://tool-code-exec:8101
+    depends_on:
+      tool-registry:
+        condition: service_healthy
+
+  # ── Agents ──────────────────────────────────────────────────────────────────
+  agent-search:
+    build:
+      context: .
+      dockerfile: agents/agent-search/Dockerfile
+    ports:
+      - "8001:8001"
+    networks: [agents-net]
+    environment:
+      REDIS_URL: redis://redis:6379
+      QDRANT_URL: http://qdrant:6333
+      KAFKA_BROKERS: kafka:9092
+      TOOL_REGISTRY_URL: http://tool-registry:8000
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
+    depends_on:
+      tool-registry:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  agent-summarize:
+    build:
+      context: .
+      dockerfile: agents/agent-summarize/Dockerfile
+    ports:
+      - "8002:8002"
+    networks: [agents-net]
+    environment:
+      REDIS_URL: redis://redis:6379
+      QDRANT_URL: http://qdrant:6333
+      KAFKA_BROKERS: kafka:9092
+      TOOL_REGISTRY_URL: http://tool-registry:8000
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
+    depends_on:
+      tool-registry:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  agent-code:
+    build:
+      context: .
+      dockerfile: agents/agent-code/Dockerfile
+    ports:
+      - "8003:8003"
+    networks: [agents-net]
+    environment:
+      REDIS_URL: redis://redis:6379
+      QDRANT_URL: http://qdrant:6333
+      KAFKA_BROKERS: kafka:9092
+      TOOL_REGISTRY_URL: http://tool-registry:8000
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
+    depends_on:
+      tool-registry:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  # ── Orchestrator ─────────────────────────────────────────────────────────────
+  orchestrator:
+    build:
+      context: .
+      dockerfile: orchestrator/Dockerfile
+    ports:
+      - "9000:9000"
+    networks: [agents-net]
+    environment:
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: kafka:9092
+      AGENT_SEARCH_URL: http://agent-search:8001
+      AGENT_SUMMARIZE_URL: http://agent-summarize:8002
+      AGENT_CODE_URL: http://agent-code:8003
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/orchestrator
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
+      ALLOWED_CALLERS: "orchestrator,agent-search,agent-summarize,agent-code,test"
+    depends_on:
+      - agent-search
+      - agent-summarize
+      - agent-code
+      - redis
+      - kafka
+
+volumes:
+  qdrant_data:
