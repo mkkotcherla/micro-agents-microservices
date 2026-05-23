@@ -39,31 +39,26 @@ info "All prerequisites met (Python $PYTHON_VERSION)"
 if [[ ! -f "$REPO_ROOT/.env" ]]; then
   if [[ -f "$REPO_ROOT/.env.example" ]]; then
     cp "$REPO_ROOT/.env.example" "$REPO_ROOT/.env"
-    warn ".env created from .env.example — edit it with your real values before continuing"
-  else
-    info "Creating minimal .env..."
-    cat > "$REPO_ROOT/.env" <<'EOF'
-OPENAI_API_KEY=sk-replace-me
-REDIS_URL=redis://localhost:6379
-QDRANT_URL=http://localhost:6333
-KAFKA_BROKERS=localhost:9092
-TOOL_REGISTRY_URL=http://localhost:8000
-OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
-DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/agents
-LOG_LEVEL=INFO
-EOF
-    warn ".env created with placeholder values. Set OPENAI_API_KEY before running agents."
+    warn ".env created from .env.example — set OPENAI_API_KEY before continuing"
+    exit 0
   fi
-else
-  info ".env already exists — skipping"
 fi
+info ".env already exists — skipping"
 
 # ── 3. Start infrastructure containers ───────────────────────────────────────
-info "Starting infrastructure services (redis, qdrant, kafka, otel-collector, prometheus)..."
+info "Starting infrastructure services..."
 cd "$REPO_ROOT"
-docker compose up -d redis qdrant kafka otel-collector prometheus
+docker compose up -d postgres redis qdrant zookeeper kafka otel-collector prometheus
 
 # ── 4. Wait for services to be healthy ───────────────────────────────────────
+info "Waiting for Postgres..."
+for i in {1..30}; do
+  if docker compose exec -T postgres pg_isready -U postgres 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+
 info "Waiting for Redis..."
 for i in {1..30}; do
   if docker compose exec -T redis redis-cli ping 2>/dev/null | grep -q PONG; then
@@ -74,7 +69,7 @@ done
 
 info "Waiting for Kafka..."
 for i in {1..60}; do
-  if docker compose exec -T kafka kafka-topics.sh --list --bootstrap-server localhost:9092 2>/dev/null; then
+  if docker compose exec -T kafka kafka-topics --list --bootstrap-server localhost:9092 2>/dev/null; then
     break
   fi
   sleep 2
@@ -101,10 +96,11 @@ echo ""
 echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 echo -e "${GREEN}  Infrastructure is ready!${NC}"
 echo ""
+echo "  Postgres:       postgres://localhost:5432"
 echo "  Redis:          redis://localhost:6379"
 echo "  Qdrant:         http://localhost:6333"
 echo "  Kafka:          localhost:9092"
-echo "  OTel Collector: http://localhost:4317 (gRPC) / :4318 (HTTP)"
+echo "  OTel / Jaeger:  http://localhost:4317 (gRPC) / :4318 (HTTP) / :16686 (UI)"
 echo "  Prometheus:     http://localhost:9090"
 echo ""
 echo "  Next steps:"
